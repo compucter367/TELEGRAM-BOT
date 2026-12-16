@@ -2,15 +2,12 @@ import 'dotenv/config';
 import express from 'express';
 import dns from 'node:dns';
 import { Telegraf } from 'telegraf';
-import { GoogleGenAI } from '@google/genai';
 import { MongoClient } from 'mongodb';
 
-// Lokal kompyuterda DNS muammosi bo'lsa kerak; Railway'da shart emas
 if (!process.env.RAILWAY_ENVIRONMENT) {
   dns.setServers(['8.8.8.8', '8.8.4.4']);
 }
 
-// Qiymatlardagi ortiqcha bo'sh joy / \r belgilarini olib tashlaymiz
 const env = (key) => (process.env[key] || '').trim();
 
 const BOT_TOKEN = env('BOT_TOKEN');
@@ -18,23 +15,18 @@ const GEMINI_API_KEY = env('GEMINI_API_KEY');
 const MONGODB_URI = env('MONGODB_URI');
 const MODEL = env('GEMINI_MODEL') || 'gemini-2.5-flash';
 const PORT = Number(env('PORT')) || 3000;
-const HISTORY_LIMIT = 20; // AI ga yuboriladigan oxirgi xabarlar soni
+const HISTORY_LIMIT = 20;
 
-// Adminlar: Telegram ID lar, vergul bilan (masalan: 123456789,987654321)
 const ADMIN_IDS = env('ADMIN_ID')
   .split(',')
   .map((s) => Number(s.trim()))
   .filter(Boolean);
 
-// ---------- Express (Railway healthcheck) ----------
-// MUHIM: server eng birinchi ishga tushadi, MongoDB/bot xatosi bo'lsa ham
-// Railway "failed to respond" demaydi, xatoni esa Deploy logs'da ko'rasiz.
 const app = express();
 app.get('/', (req, res) => res.send('AI chat bot ishlayapti'));
 app.get('/health', (req, res) => res.json({ ok: true }));
 app.listen(PORT, '0.0.0.0', () => console.log(`Server ${PORT}-portda ishlayapti`));
 
-// Tushunarsiz crash bo'lmasin: xatoni logga yozamiz
 process.on('unhandledRejection', (err) => console.error('unhandledRejection:', err));
 process.on('uncaughtException', (err) => console.error('uncaughtException:', err));
 
@@ -42,9 +34,6 @@ const missing = ['BOT_TOKEN', 'GEMINI_API_KEY', 'MONGODB_URI'].filter((k) => !en
 if (missing.length) {
   console.error(`Railway -> Variables bo'limida yo'q: ${missing.join(', ')}`);
   process.exit(1);
-}
-if (!ADMIN_IDS.length) {
-  console.warn("ADMIN_ID berilmagan: admin buyruqlari o'chirilgan");
 }
 
 const SYSTEM_PROMPT =
@@ -55,7 +44,6 @@ const SYSTEM_PROMPT =
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// ---------- MongoDB ----------
 const mongo = new MongoClient(MONGODB_URI, { serverSelectionTimeoutMS: 10000 });
 let messages;
 let users;
@@ -69,7 +57,6 @@ try {
   console.log('MongoDB ulandi');
 } catch (err) {
   console.error("MongoDB'ga ulanib bo'lmadi:", err.message);
-  console.error("Atlas -> Network Access -> 0.0.0.0/0 qo'shilganini va MONGODB_URI to'g'riligini tekshiring");
   process.exit(1);
 }
 
@@ -79,12 +66,10 @@ async function getHistory(chatId) {
     .sort({ createdAt: -1 })
     .limit(HISTORY_LIMIT)
     .toArray();
-  // Gemini'da bot roli "assistant" emas, "model" deb nomlanadi
   const history = docs.reverse().map((d) => ({
     role: d.role === 'assistant' ? 'model' : 'user',
     parts: [{ text: d.content }],
   }));
-  // Gemini suhbat "user" bilan boshlanishini talab qiladi
   while (history.length && history[0].role !== 'user') history.shift();
   return history;
 }
@@ -110,27 +95,44 @@ async function touchUser(ctx, inc = 0) {
   );
 }
 
-// ---------- Gemini ----------
-const ai = new GoogleGenAI({
-  apiKey: GEMINI_API_KEY,
-  vertexai: true,
-});
+async function askGemini(history, text) {
+  const base = 'https://generativelanguage.' + 'https://googleapis.com';
+  const endpoint = base + MODEL + ':generateContent';
+  const headers = { 'Content-Type': 'application/json' };
+  if (GEMINI_API_KEY.startsWith('AQ.')) {
+    headers['Authorization'] = 'Bearer ' + GEMINI_API_KEY;
+  } else {
+    headers['x-goog-api-key'] = GEMINI_API_KEY;
+  }
 
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+      contents: [...history, { role: 'user', parts: [{ text }] }],
+    }),
+  });
 
+  const data = await res.json();
+  if (!res.ok) {
+    const err = new Error(data?.error?.message || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || 'Javob olinmadi.';
+}
 
-// ---------- Telegram bot ----------
 const bot = new Telegraf(BOT_TOKEN);
 
 const isAdmin = (ctx) => ADMIN_IDS.includes(ctx.from?.id);
 const reply = (ctx, text) => ctx.reply(String(text).slice(0, 4000));
 const getArgs = (ctx) => ctx.message.text.split(/\s+/).slice(1);
 
-// Handler ichidagi kutilmagan xatolar botni yiqitmasin
 bot.catch((err, ctx) => {
   console.error(`Bot xatosi (${ctx.updateType}):`, err);
 });
 
-// Faqat adminlar uchun buyruq (boshqalarga jim turadi)
 function adminCommand(name, handler) {
   bot.command(name, async (ctx) => {
     if (!isAdmin(ctx)) return;
@@ -143,7 +145,6 @@ function adminCommand(name, handler) {
   });
 }
 
-// Bloklangan foydalanuvchi: hech qanday xabar yoki buyruq ishlamaydi
 bot.use(async (ctx, next) => {
   if (ctx.chat && !isAdmin(ctx)) {
     const user = await users.findOne({ chatId: ctx.chat.id });
@@ -164,7 +165,6 @@ bot.command('clear', async (ctx) => {
   await ctx.reply('Suhbat tarixi tozalandi.');
 });
 
-// ---------- Admin buyruqlari ----------
 adminCommand('admin', (ctx) =>
   reply(
     ctx,
@@ -254,22 +254,20 @@ adminCommand('broadcast', async (ctx) => {
       await bot.telegram.sendMessage(u.chatId, text);
       sent++;
     } catch {
-      failed++; // masalan, foydalanuvchi botni bloklagan
+      failed++;
     }
-    await sleep(50); // Telegram limitidan oshmaslik uchun
+    await sleep(50);
   }
   await reply(ctx, `Tayyor. Yuborildi: ${sent}, xato: ${failed}`);
 });
 
-// ---------- Oddiy matn: AI javob ----------
-const lastRequest = new Map(); // har bir foydalanuvchining oxirgi so'rov vaqti
+const lastRequest = new Map();
 
 bot.on('text', async (ctx) => {
   const chatId = ctx.chat.id;
   const text = ctx.message.text;
 
   try {
-    // Tezlik cheklovi: 3 soniyada bittadan ko'p so'rov yo'q
     const now = Date.now();
     if (now - (lastRequest.get(chatId) || 0) < 3000) {
       return ctx.reply('Sekinroq yozing, iltimos.');
@@ -280,22 +278,15 @@ bot.on('text', async (ctx) => {
     await ctx.sendChatAction('typing');
 
     const history = await getHistory(chatId);
-    const response = await ai.models.generateContent({
-      model: MODEL,
-      contents: [...history, { role: 'user', parts: [{ text }] }],
-      config: { systemInstruction: SYSTEM_PROMPT },
-    });
-
-    const answer = response.text?.trim() || 'Javob olinmadi.';
+    const answer = await askGemini(history, text);
 
     await saveMessage(chatId, 'user', text);
     await saveMessage(chatId, 'assistant', answer);
 
     await reply(ctx, answer);
 
-    // Adminga foydalanuvchi xabari va bot javobini yuborish
     for (const adminId of ADMIN_IDS) {
-      if (adminId === chatId) continue; // adminning o'z xabari o'ziga qaytmasin
+      if (adminId === chatId) continue;
       bot.telegram
         .sendMessage(
           adminId,
@@ -308,13 +299,10 @@ bot.on('text', async (ctx) => {
     if (err?.status === 429) {
       return ctx.reply("Hozir so'rovlar ko'p, 1 daqiqadan keyin qayta yozing.");
     }
-    await ctx.reply("Xatolik yuz berdi, birozdan keyin qayta urinib ko'ring.");
+    await ctx.reply(`Xatolik (${err?.status || 'noma’lum'}): ${err?.message || err}`);
   }
 });
 
-// ---------- Ishga tushirish ----------
-// launch() polling davomida tugamaydi, shuning uchun await qilinmaydi.
-// Token xato bo'lsa yoki 409 Conflict (bot boshqa joyda ham ishlayapti) bo'lsa logga chiqadi.
 bot
   .launch({ dropPendingUpdates: true }, () => console.log('Bot ishga tushdi'))
   .catch((err) => {
@@ -328,9 +316,7 @@ const shutdown = async (signal) => {
   stopping = true;
   try {
     bot.stop(signal);
-  } catch {
-    /* bot hali ishga tushmagan bo'lishi mumkin */
-  }
+  } catch {}
   await mongo.close().catch(() => {});
   process.exit(0);
 };
