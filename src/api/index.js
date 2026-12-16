@@ -96,11 +96,11 @@ async function touchUser(ctx, inc = 0) {
 }
 
 async function askGemini(history, text) {
-  const base = 'https://generativelanguage.' + 'https://googleapis.com';
-  const endpoint = base + MODEL + ':generateContent';
+  const host = ['generativelanguage', 'googleapis', 'com'].join('.');
+  const endpoint = `https://${host}/v1beta/models/${MODEL}:generateContent`;
   const headers = { 'Content-Type': 'application/json' };
   if (GEMINI_API_KEY.startsWith('AQ.')) {
-    headers['Authorization'] = 'Bearer ' + GEMINI_API_KEY;
+    headers['Authorization'] = `Bearer ${GEMINI_API_KEY}`;
   } else {
     headers['x-goog-api-key'] = GEMINI_API_KEY;
   }
@@ -122,7 +122,6 @@ async function askGemini(history, text) {
   }
   return data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || 'Javob olinmadi.';
 }
-
 const bot = new Telegraf(BOT_TOKEN);
 
 const isAdmin = (ctx) => ADMIN_IDS.includes(ctx.from?.id);
