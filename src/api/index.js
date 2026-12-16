@@ -16,7 +16,7 @@ const env = (key) => (process.env[key] || '').trim();
 const BOT_TOKEN = env('BOT_TOKEN');
 const GEMINI_API_KEY = env('GEMINI_API_KEY');
 const MONGODB_URI = env('MONGODB_URI');
-const MODEL = env('GEMINI_MODEL') || 'gemini-3.6-flash';
+const MODEL = env('GEMINI_MODEL') || 'gemini-2.5-flash';
 const PORT = Number(env('PORT')) || 3000;
 const HISTORY_LIMIT = 20; // AI ga yuboriladigan oxirgi xabarlar soni
 
@@ -111,7 +111,12 @@ async function touchUser(ctx, inc = 0) {
 }
 
 // ---------- Gemini ----------
-const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
+const ai = new GoogleGenAI({
+  apiKey: GEMINI_API_KEY,
+  vertexai: true,
+});
+
+
 
 // ---------- Telegram bot ----------
 const bot = new Telegraf(BOT_TOKEN);
