@@ -1,331 +1,288 @@
 import 'dotenv/config';
 import express from 'express';
-import { Telegraf, Markup } from 'telegraf';
+import dns from 'node:dns';
+import { Telegraf } from 'telegraf';
+import { GoogleGenAI } from '@google/genai';
+import { MongoClient } from 'mongodb';
 
-const BOT_TOKEN = process.env.BOT_TOKEN;
-const ADMIN_ID = Number(process.env.ADMIN_ID || 0);
+dns.setServers(["8.8.8.8", "8.8.4.4"]);
+
+const { BOT_TOKEN, GEMINI_API_KEY, MONGODB_URI } = process.env;
+const MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
 const PORT = process.env.PORT || 3000;
-const API = 'https://fakestoreapi.com';
-const PAGE_SIZE = 5;
+const HISTORY_LIMIT = 20; // AI ga yuboriladigan oxirgi xabarlar soni
 
-if (!BOT_TOKEN) {
-  console.error('BOT_TOKEN topilmadi. .env faylini tekshiring.');
+// Adminlar: Telegram ID lar, vergul bilan (masalan: 123456789,987654321)
+const ADMIN_IDS = (process.env.ADMIN_ID || '')
+  .split(',')
+  .map((s) => Number(s.trim()))
+  .filter(Boolean);
+
+if (!BOT_TOKEN || !GEMINI_API_KEY || !MONGODB_URI) {
+  console.error(".env faylida BOT_TOKEN, GEMINI_API_KEY va MONGODB_URI bo'lishi kerak");
   process.exit(1);
 }
+if (!ADMIN_IDS.length) {
+  console.warn("ADMIN_ID berilmagan: admin buyruqlari o'chirilgan");
+}
 
+const SYSTEM_PROMPT =
+  "Sen Telegram'dagi aqlli yordamchisan. Foydalanuvchi bilan o'zbek tilida " +
+  "(u boshqa tilda yozsa, o'sha tilda) qisqa va aniq suhbatlash. " +
+  "Oldingi xabarlarni doim hisobga ol: foydalanuvchi qisqa yoki to'liq bo'lmagan " +
+  "xabar yozsa (masalan, faqat raqamlar), uni oldingi suhbat kontekstida tushun.";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------- MongoDB ----------
+const mongo = new MongoClient(MONGODB_URI);
+await mongo.connect();
+const db = mongo.db('aichatbot');
+const messages = db.collection('messages');
+const users = db.collection('users');
+await messages.createIndex({ chatId: 1, createdAt: 1 });
+await users.createIndex({ chatId: 1 }, { unique: true });
+console.log('MongoDB ulandi');
+
+async function getHistory(chatId) {
+  const docs = await messages
+    .find({ chatId })
+    .sort({ createdAt: -1 })
+    .limit(HISTORY_LIMIT)
+    .toArray();
+  // Gemini'da bot roli "assistant" emas, "model" deb nomlanadi
+  return docs.reverse().map((d) => ({
+    role: d.role === 'assistant' ? 'model' : 'user',
+    parts: [{ text: d.content }],
+  }));
+}
+
+async function saveMessage(chatId, role, content) {
+  await messages.insertOne({ chatId, role, content, createdAt: new Date() });
+}
+
+async function touchUser(ctx, inc = 0) {
+  const now = new Date();
+  await users.updateOne(
+    { chatId: ctx.chat.id },
+    {
+      $set: {
+        firstName: ctx.from?.first_name || '',
+        username: ctx.from?.username || '',
+        lastSeen: now,
+      },
+      $inc: { messageCount: inc },
+      $setOnInsert: { createdAt: now, banned: false },
+    },
+    { upsert: true }
+  );
+}
+
+// ---------- Gemini ----------
+const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
+
+// ---------- Telegram bot ----------
 const bot = new Telegraf(BOT_TOKEN);
 
-// ---------- Xotira (oddiy) ----------
-const carts = new Map();        // userId -> { productId: qty }
-const searchState = new Map();  // userId -> { waiting: bool, results: [] }
+const isAdmin = (ctx) => ADMIN_IDS.includes(ctx.from?.id);
+const reply = (ctx, text) => ctx.reply(String(text).slice(0, 4000));
+const getArgs = (ctx) => ctx.message.text.split(/\s+/).slice(1);
 
-// ---------- API yordamchilari ----------
-async function api(path, options) {
-  const res = await fetch(API + path, options);
-  if (!res.ok) throw new Error(`API xato: ${res.status}`);
-  return res.json();
+// Faqat adminlar uchun buyruq (boshqalarga jim turadi)
+function adminCommand(name, handler) {
+  bot.command(name, async (ctx) => {
+    if (!isAdmin(ctx)) return;
+    try {
+      await handler(ctx);
+    } catch (err) {
+      console.error(err);
+      await reply(ctx, 'Xatolik: ' + err.message);
+    }
+  });
 }
-const getProducts = () => api('/products');
-const getProduct = (id) => api(`/products/${id}`);
 
-// Dollarni so'mga o'tkazish kursi (.env dagi USD_RATE orqali o'zgartirish mumkin)
-const USD_RATE = Number(process.env.USD_RATE || 12500);
-const money = (usd) => {
-  const som = Math.round((Number(usd) * USD_RATE) / 1000) * 1000;
-  return `${String(som).replace(/\B(?=(\d{3})+(?!\d))/g, ' ')} so'm`;
-};
+// Bloklangan foydalanuvchi: hech qanday xabar yoki buyruq ishlamaydi
+bot.use(async (ctx, next) => {
+  if (ctx.chat && !isAdmin(ctx)) {
+    const user = await users.findOne({ chatId: ctx.chat.id });
+    if (user?.banned) return ctx.reply('Siz bloklangansiz.');
+  }
+  return next();
+});
 
-// Fake Store API mahsulotlarining o'zbekcha nomlari (id -> nom)
-const UZ_NAMES = {
-  1: "Fjallraven Foldsack No. 1 ryukzak (15\" noutbuk uchun)",
-  2: "Erkaklar uchun premium futbolka (slim fit)",
-  3: "Erkaklar paxta kurtkasi",
-  4: "Erkaklar uchun oddiy ko'ylak (slim fit)",
-  5: "John Hardy ayollar bilaguzugi (oltin va kumush, ajdaho)",
-  6: "Sof oltin mikropave uzuk",
-  7: "Oq oltin qoplamali \"Princess\" uzuk",
-  8: "Pushti oltin qoplamali po'lat sirg'alar",
-  9: "WD 2TB tashqi qattiq disk (USB 3.0)",
-  10: "SanDisk SSD PLUS 1TB ichki SSD",
-  11: "Silicon Power 256GB SSD (SATA III)",
-  12: "WD 4TB o'yin uchun tashqi disk (PS4)",
-  13: "Acer SB220Q 21.5 dyuymli Full HD monitor",
-  14: "Samsung 49 dyuymli egri o'yin monitori (144Hz)",
-  15: "Ayollar uchun 3-in-1 qishki kurtka",
-  16: "Ayollar sun'iy teri moto kurtkasi (kapyushonli)",
-  17: "Ayollar yomg'irpo'shi (yo'l-yo'l)",
-  18: "Ayollar qisqa yengli futbolkasi (V yoqa)",
-  19: "Opna ayollar sport futbolkasi (qisqa yeng)",
-  20: "DANVOUY ayollar paxta futbolkasi",
-};
-const uzName = (p) => UZ_NAMES[p.id] || p.title;
-const isAdmin = (ctx) => ADMIN_ID && ctx.from.id === ADMIN_ID;
-const esc = (s) => String(s).replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]));
+bot.start(async (ctx) => {
+  await touchUser(ctx);
+  await ctx.reply(
+    "Salom! Men AI chat botman.\nSavol bering, javob beraman va suhbatni eslab qolaman.\nSuhbatlar saqlanad.\n\n/clear - suhbat tarixini tozalash"
+  );
+});
 
-// ---------- Menyu ----------
-const mainMenu = Markup.keyboard([
-  ['📦 Mahsulotlar', '🗂 Kategoriyalar'],
-  ['🔍 Qidirish', '🛒 Savat'],
-]).resize();
+bot.command('clear', async (ctx) => {
+  await messages.deleteMany({ chatId: ctx.chat.id });
+  await ctx.reply('Suhbat tarixi tozalandi.');
+});
 
-bot.start((ctx) =>
-  ctx.reply(
-    `Salom, ${ctx.from.first_name}! 👋\nDo'kon botiga xush kelibsiz.\nQuyidagi menyudan tanlang:`,
-    mainMenu
-  )
-);
-
-bot.help((ctx) =>
-  ctx.reply(
+// ---------- Admin buyruqlari ----------
+adminCommand('admin', (ctx) =>
+  reply(
+    ctx,
     [
-      'Buyruqlar:',
-      "/products - mahsulotlar ro'yxati",
-      '/search - qidirish',
-      '/cart - savat',
-      '',
-      'Admin (CRUD):',
-      '/addproduct nom | narx | kategoriya | tavsif',
-      '/editprice id narx',
-      '/deleteproduct id',
+      'Admin buyruqlari:',
+      '/stats - statistika',
+      '/users - oxirgi 20 ta foydalanuvchi',
+      '/history <id> - foydalanuvchi suhbati (oxirgi 10 ta)',
+      '/cleanuser <id> - foydalanuvchi tarixini tozalash',
+      '/ban <id> - bloklash',
+      '/unban <id> - blokdan chiqarish',
+      '/broadcast <matn> - hammaga xabar yuborish',
     ].join('\n')
   )
 );
 
-// ---------- Ro'yxat (pagination) ----------
-async function fetchScope(scope, userId) {
-  if (scope === 'all') return getProducts();
-  if (scope === 's') return (searchState.get(userId) || {}).results || [];
-  return [];
-}
-
-async function showList(ctx, scope, page = 0, title = '📦 Mahsulotlar') {
-  const items = await fetchScope(scope, ctx.from.id);
-  if (!items.length) {
-    const text = 'Hech narsa topilmadi 😕';
-    return ctx.callbackQuery ? ctx.editMessageText(text) : ctx.reply(text);
-  }
-  const pages = Math.ceil(items.length / PAGE_SIZE);
-  page = Math.max(0, Math.min(page, pages - 1));
-  const slice = items.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
-
-  const rows = slice.map((p) => [
-    Markup.button.callback(`🛒 ${uzName(p).slice(0, 32)} - ${money(p.price)}`, `add:${p.id}`),
+adminCommand('stats', async (ctx) => {
+  const startOfDay = new Date();
+  startOfDay.setHours(0, 0, 0, 0);
+  const [totalUsers, bannedUsers, totalMessages, todayMessages] = await Promise.all([
+    users.countDocuments(),
+    users.countDocuments({ banned: true }),
+    messages.countDocuments(),
+    messages.countDocuments({ createdAt: { $gte: startOfDay } }),
   ]);
-  const nav = [];
-  if (page > 0) nav.push(Markup.button.callback('⬅️', `list:${scope}:${page - 1}`));
-  nav.push(Markup.button.callback(`${page + 1}/${pages}`, 'noop'));
-  if (page < pages - 1) nav.push(Markup.button.callback('➡️', `list:${scope}:${page + 1}`));
-  rows.push(nav);
+  await reply(
+    ctx,
+    `Statistika:\nFoydalanuvchilar: ${totalUsers}\nBloklanganlar: ${bannedUsers}\nJami xabarlar: ${totalMessages}\nBugungi xabarlar: ${todayMessages}`
+  );
+});
 
-  const text = `${title} (${items.length} ta)\nMahsulotni bossangiz savatga qo'shiladi 🛒`;
-  const kb = Markup.inlineKeyboard(rows);
-  if (ctx.callbackQuery) {
+adminCommand('users', async (ctx) => {
+  const list = await users.find().sort({ lastSeen: -1 }).limit(20).toArray();
+  if (!list.length) return reply(ctx, "Foydalanuvchilar yo'q");
+  const lines = list.map(
+    (u) =>
+      `${u.chatId} | ${u.firstName || '-'} ${u.username ? '@' + u.username : ''} | ${u.messageCount || 0} xabar${u.banned ? ' | BLOK' : ''}`
+  );
+  await reply(ctx, lines.join('\n'));
+});
+
+adminCommand('history', async (ctx) => {
+  const chatId = Number(getArgs(ctx)[0]);
+  if (!Number.isFinite(chatId)) return reply(ctx, 'Ishlatilishi: /history <id>');
+  const list = await messages
+    .find({ chatId })
+    .sort({ createdAt: -1 })
+    .limit(10)
+    .toArray();
+  if (!list.length) return reply(ctx, "Xabarlar yo'q");
+  const lines = list
+    .reverse()
+    .map((m) => `${m.role === 'user' ? 'Foydalanuvchi' : 'Bot'}: ${m.content.slice(0, 300)}`);
+  await reply(ctx, lines.join('\n\n'));
+});
+
+adminCommand('cleanuser', async (ctx) => {
+  const chatId = Number(getArgs(ctx)[0]);
+  if (!Number.isFinite(chatId)) return reply(ctx, 'Ishlatilishi: /cleanuser <id>');
+  const r = await messages.deleteMany({ chatId });
+  await reply(ctx, `${r.deletedCount} ta xabar o'chirildi`);
+});
+
+adminCommand('ban', async (ctx) => {
+  const chatId = Number(getArgs(ctx)[0]);
+  if (!Number.isFinite(chatId)) return reply(ctx, 'Ishlatilishi: /ban <id>');
+  const r = await users.updateOne({ chatId }, { $set: { banned: true } });
+  await reply(ctx, r.matchedCount ? `${chatId} bloklandi` : 'Bunday foydalanuvchi topilmadi');
+});
+
+adminCommand('unban', async (ctx) => {
+  const chatId = Number(getArgs(ctx)[0]);
+  if (!Number.isFinite(chatId)) return reply(ctx, 'Ishlatilishi: /unban <id>');
+  const r = await users.updateOne({ chatId }, { $set: { banned: false } });
+  await reply(ctx, r.matchedCount ? `${chatId} blokdan chiqarildi` : 'Bunday foydalanuvchi topilmadi');
+});
+
+adminCommand('broadcast', async (ctx) => {
+  const text = ctx.message.text.replace(/^\/broadcast(@\w+)?\s*/, '').trim();
+  if (!text) return reply(ctx, 'Ishlatilishi: /broadcast <matn>');
+  const list = await users.find({ banned: { $ne: true } }).toArray();
+  await reply(ctx, `${list.length} ta foydalanuvchiga yuborilmoqda...`);
+  let sent = 0;
+  let failed = 0;
+  for (const u of list) {
     try {
-      return await ctx.editMessageText(text, kb);
+      await bot.telegram.sendMessage(u.chatId, text);
+      sent++;
     } catch {
-      return ctx.reply(text, kb);
+      failed++; // masalan, foydalanuvchi botni bloklagan
     }
+    await sleep(50); // Telegram limitidan oshmaslik uchun
   }
-  return ctx.reply(text, kb);
-}
-
-bot.command('products', (ctx) => showList(ctx, 'all', 0));
-bot.hears('📦 Mahsulotlar', (ctx) => showList(ctx, 'all', 0));
-
-bot.action(/^list:(.+):(\d+)$/, async (ctx) => {
-  await ctx.answerCbQuery();
-  const [, scope, page] = ctx.match;
-  const titles = { all: '📦 Mahsulotlar', s: '🔍 Qidiruv natijalari' };
-  return showList(ctx, scope, Number(page), titles[scope]);
+  await reply(ctx, `Tayyor. Yuborildi: ${sent}, xato: ${failed}`);
 });
 
-bot.action('noop', (ctx) => ctx.answerCbQuery());
+// ---------- Oddiy matn: AI javob ----------
+const lastRequest = new Map(); // har bir foydalanuvchining oxirgi so'rov vaqti
 
-// ---------- Kategoriyalar (faqat nomi, ishlamaydi) ----------
-bot.hears('🗂 Kategoriyalar', (ctx) => ctx.reply("Kategoriya yo'q 🚫"));
+bot.on('text', async (ctx) => {
+  const chatId = ctx.chat.id;
+  const text = ctx.message.text;
 
-// ---------- Qidirish ----------
-function askSearch(ctx) {
-  searchState.set(ctx.from.id, { waiting: true, results: [] });
-  return ctx.reply("Qidirmoqchi bo'lgan mahsulot nomini yozing (masalan: kurtka, monitor, futbolka):");
-}
-bot.command('search', askSearch);
-bot.hears('🔍 Qidirish', askSearch);
-
-// ---------- Savat ----------
-function getCart(userId) {
-  if (!carts.has(userId)) carts.set(userId, {});
-  return carts.get(userId);
-}
-
-bot.action(/^add:(\d+)$/, async (ctx) => {
-  const cart = getCart(ctx.from.id);
-  const id = ctx.match[1];
-  cart[id] = (cart[id] || 0) + 1;
-  return ctx.answerCbQuery("✅ Savatga qo'shildi");
-});
-
-async function renderCart(ctx, edit = false) {
-  const cart = getCart(ctx.from.id);
-  const ids = Object.keys(cart);
-  if (!ids.length) {
-    const t = "🛒 Savat bo'sh.";
-    return edit ? ctx.editMessageText(t) : ctx.reply(t);
-  }
-  const products = await Promise.all(ids.map(getProduct));
-  let total = 0;
-  const lines = products.map((p, i) => {
-    const qty = cart[p.id];
-    const sum = qty * p.price;
-    total += sum;
-    return `${i + 1}. ${esc(uzName(p).slice(0, 40))}\n   ${qty} x ${money(p.price)} = <b>${money(sum)}</b>`;
-  });
-  const text = `🛒 <b>Savat</b>\n\n${lines.join('\n\n')}\n\n💵 Jami: <b>${money(total)}</b>`;
-
-  const rows = products.map((p, i) => [
-    Markup.button.callback('➖', `dec:${p.id}`),
-    Markup.button.callback(`${i + 1}. ${cart[p.id]} ta`, 'noop'),
-    Markup.button.callback('➕', `add2:${p.id}`),
-    Markup.button.callback('🗑', `rm:${p.id}`),
-  ]);
-  rows.push([
-    Markup.button.callback('🧹 Tozalash', 'clear'),
-    Markup.button.callback('✅ Buyurtma berish', 'order'),
-  ]);
-  const opts = { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) };
-  if (edit) {
-    try {
-      return await ctx.editMessageText(text, opts);
-    } catch {
-      return;
-    }
-  }
-  return ctx.reply(text, opts);
-}
-
-bot.command('cart', (ctx) => renderCart(ctx));
-bot.hears('🛒 Savat', (ctx) => renderCart(ctx));
-
-bot.action(/^add2:(\d+)$/, async (ctx) => {
-  const cart = getCart(ctx.from.id);
-  cart[ctx.match[1]] = (cart[ctx.match[1]] || 0) + 1;
-  await ctx.answerCbQuery();
-  return renderCart(ctx, true);
-});
-bot.action(/^dec:(\d+)$/, async (ctx) => {
-  const cart = getCart(ctx.from.id);
-  const id = ctx.match[1];
-  if (cart[id] > 1) cart[id] -= 1;
-  else delete cart[id];
-  await ctx.answerCbQuery();
-  return renderCart(ctx, true);
-});
-bot.action(/^rm:(\d+)$/, async (ctx) => {
-  delete getCart(ctx.from.id)[ctx.match[1]];
-  await ctx.answerCbQuery("O'chirildi");
-  return renderCart(ctx, true);
-});
-bot.action('clear', async (ctx) => {
-  carts.set(ctx.from.id, {});
-  await ctx.answerCbQuery('Tozalandi');
-  return ctx.editMessageText("🛒 Savat bo'sh.");
-});
-
-bot.action('order', async (ctx) => {
-  const cart = getCart(ctx.from.id);
-  const ids = Object.keys(cart);
-  if (!ids.length) return ctx.answerCbQuery("Savat bo'sh");
-  await ctx.answerCbQuery();
   try {
-    // Fake Store API'ga savat yuborish (haqiqiy saqlanmaydi, demo)
-    const res = await api('/carts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        userId: 1,
-        date: new Date().toISOString().slice(0, 10),
-        products: ids.map((id) => ({ productId: Number(id), quantity: cart[id] })),
-      }),
+    // Tezlik cheklovi: 3 soniyada bittadan ko'p so'rov yo'q
+    const now = Date.now();
+    if (now - (lastRequest.get(chatId) || 0) < 3000) {
+      return ctx.reply('Sekinroq yozing, iltimos.');
+    }
+    lastRequest.set(chatId, now);
+
+    await touchUser(ctx, 1);
+    await ctx.sendChatAction('typing');
+
+    const history = await getHistory(chatId);
+    const response = await ai.models.generateContent({
+      model: MODEL,
+      contents: [...history, { role: 'user', parts: [{ text }] }],
+      config: { systemInstruction: SYSTEM_PROMPT },
     });
-    carts.set(ctx.from.id, {});
-    await ctx.editMessageText(`✅ Buyurtma qabul qilindi! (№${res.id})\nRahmat! 🙌`);
-    if (ADMIN_ID) {
+
+    const answer = response.text?.trim() || 'Javob olinmadi.';
+
+    await saveMessage(chatId, 'user', text);
+    await saveMessage(chatId, 'assistant', answer);
+
+    await ctx.reply(answer);
+
+    // Adminga foydalanuvchi xabari va bot javobini yuborish
+    for (const adminId of ADMIN_IDS) {
+      if (adminId === chatId) continue; // adminning o'z xabari o'ziga qaytmasin
       bot.telegram
-        .sendMessage(ADMIN_ID, `🆕 Yangi buyurtma: @${ctx.from.username || ctx.from.id}, ${ids.length} xil mahsulot`)
+        .sendMessage(
+          adminId,
+          `${ctx.from.first_name || '-'} ${ctx.from.username ? '@' + ctx.from.username : ''} (${chatId}):\n${text}\n\nBot: ${answer}`.slice(0, 4000)
+        )
         .catch(() => {});
     }
-  } catch (e) {
-    console.error(e);
-    ctx.reply("Buyurtmada xatolik. Keyinroq urinib ko'ring.");
+  } catch (err) {
+    console.error(err);
+    if (err?.status === 429) {
+      return ctx.reply("Hozir so'rovlar ko'p, 1 daqiqadan keyin qayta yozing.");
+    }
+    await ctx.reply("Xatolik yuz berdi, birozdan keyin qayta urinib ko'ring.");
   }
 });
 
-// ---------- Admin: CRUD ----------
-bot.command('addproduct', async (ctx) => {
-  if (!isAdmin(ctx)) return ctx.reply('⛔ Faqat admin uchun.');
-  const parts = ctx.message.text.replace('/addproduct', '').split('|').map((s) => s.trim());
-  if (parts.length < 4) return ctx.reply('Format: /addproduct nom | narx | kategoriya | tavsif');
-  const [title, price, category, description] = parts;
-  const res = await api('/products', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ title, price: Number(price), category, description, image: 'https://i.pravatar.cc' }),
-  });
-  ctx.reply(`✅ Qo'shildi (create). ID: ${res.id}\n(Fake Store API haqiqiy saqlamaydi, demo javob.)`);
-});
-
-bot.command('editprice', async (ctx) => {
-  if (!isAdmin(ctx)) return ctx.reply('⛔ Faqat admin uchun.');
-  const [, id, price] = ctx.message.text.split(/\s+/);
-  if (!id || !price) return ctx.reply('Format: /editprice id narx');
-  const res = await api(`/products/${id}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ price: Number(price) }),
-  });
-  ctx.reply(`✏️ Yangilandi (update): ${JSON.stringify(res)}`);
-});
-
-bot.command('deleteproduct', async (ctx) => {
-  if (!isAdmin(ctx)) return ctx.reply('⛔ Faqat admin uchun.');
-  const id = ctx.message.text.split(/\s+/)[1];
-  if (!id) return ctx.reply('Format: /deleteproduct id');
-  const res = await api(`/products/${id}`, { method: 'DELETE' });
-  ctx.reply(`🗑 O'chirildi (delete): ${res ? res.title : id}`);
-});
-
-// ---------- Matn: qidiruv ----------
-bot.on('text', async (ctx) => {
-  const state = searchState.get(ctx.from.id);
-  if (state && state.waiting) {
-    const q = ctx.message.text.trim().toLowerCase();
-    const all = await getProducts();
-    const results = all.filter(
-      (p) => uzName(p).toLowerCase().includes(q) || p.title.toLowerCase().includes(q)
-    );
-    searchState.set(ctx.from.id, { waiting: false, results });
-    return showList(ctx, 's', 0, `🔍 "${ctx.message.text}"`);
-  }
-  return ctx.reply('Menyudan foydalaning yoki /help yozing.', mainMenu);
-});
-
-bot.catch((err, ctx) => {
-  console.error('Bot xatosi:', err);
-  ctx.reply("⚠️ Xatolik yuz berdi. Qayta urinib ko'ring.").catch(() => {});
-});
-
-// ---------- Express (health + oddiy API) ----------
+// ---------- Express (tekshiruv sahifasi) ----------
 const app = express();
-app.get('/', (req, res) => res.send('Store bot ishlayapti ✅'));
-app.get('/api/products', async (req, res) => {
-  try {
-    res.json(await getProducts());
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-});
-app.listen(PORT, () => console.log(`Express ${PORT}-portda`));
+app.get('/', (req, res) => res.send('AI chat bot ishlayapti'));
+app.listen(PORT, () => console.log(`Server ${PORT}-portda ishlayapti`));
 
-bot.launch().then(() => console.log('Bot ishga tushdi 🚀'));
-process.once('SIGINT', () => bot.stop('SIGINT'));
-process.once('SIGTERM', () => bot.stop('SIGTERM'));
+// ---------- Ishga tushirish ----------
+bot.launch();
+console.log('Bot ishga tushdi');
+
+const shutdown = async (signal) => {
+  bot.stop(signal);
+  await mongo.close();
+  process.exit(0);
+};
+process.once('SIGINT', () => shutdown('SIGINT'));
+process.once('SIGTERM', () => shutdown('SIGTERM'));
