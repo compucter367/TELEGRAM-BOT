@@ -22,18 +22,18 @@ const ADMIN_IDS = env('ADMIN_ID')
   .map((s) => Number(s.trim()))
   .filter(Boolean);
 
+// ---------- Express (Railway healthcheck) ----------
 const app = express();
 app.get('/', (req, res) => res.send('AI chat bot ishlayapti'));
 app.get('/health', (req, res) => res.json({ ok: true }));
 app.listen(PORT, '0.0.0.0', () => console.log(`Server ${PORT}-portda ishlayapti`));
 
-process.on('unhandledRejection', (err) => console.error('unhandledRejection:', err));
-process.on('uncaughtException', (err) => console.error('uncaughtException:', err));
-
-const missing = ['BOT_TOKEN', 'GEMINI_API_KEY', 'MONGODB_URI'].filter((k) => !env(k));
-if (missing.length) {
-  console.error(`Railway -> Variables bo'limida yo'q: ${missing.join(', ')}`);
+if (!BOT_TOKEN || !GEMINI_API_KEY || !MONGODB_URI) {
+  console.error(".env yoki Railway Variables'da BOT_TOKEN, GEMINI_API_KEY va MONGODB_URI bo'lishi kerak");
   process.exit(1);
+}
+if (!ADMIN_IDS.length) {
+  console.warn("ADMIN_ID berilmagan: admin buyruqlari o'chirilgan");
 }
 
 const SYSTEM_PROMPT =
@@ -44,21 +44,15 @@ const SYSTEM_PROMPT =
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const mongo = new MongoClient(MONGODB_URI, { serverSelectionTimeoutMS: 10000 });
-let messages;
-let users;
-try {
-  await mongo.connect();
-  const db = mongo.db('aichatbot');
-  messages = db.collection('messages');
-  users = db.collection('users');
-  await messages.createIndex({ chatId: 1, createdAt: 1 });
-  await users.createIndex({ chatId: 1 }, { unique: true });
-  console.log('MongoDB ulandi');
-} catch (err) {
-  console.error("MongoDB'ga ulanib bo'lmadi:", err.message);
-  process.exit(1);
-}
+// ---------- MongoDB ----------
+const mongo = new MongoClient(MONGODB_URI);
+await mongo.connect();
+const db = mongo.db('aichatbot');
+const messages = db.collection('messages');
+const users = db.collection('users');
+await messages.createIndex({ chatId: 1, createdAt: 1 });
+await users.createIndex({ chatId: 1 }, { unique: true });
+console.log('MongoDB ulandi');
 
 async function getHistory(chatId) {
   const docs = await messages
@@ -95,6 +89,7 @@ async function touchUser(ctx, inc = 0) {
   );
 }
 
+// ---------- Gemini ----------
 async function askGemini(history, text) {
   const host = ['generativelanguage', 'googleapis', 'com'].join('.');
   const endpoint = `https://${host}/v1beta/models/${MODEL}:generateContent`;
@@ -122,6 +117,7 @@ async function askGemini(history, text) {
   }
   return data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || 'Javob olinmadi.';
 }
+// ---------- Telegram bot ----------
 const bot = new Telegraf(BOT_TOKEN);
 
 const isAdmin = (ctx) => ADMIN_IDS.includes(ctx.from?.id);
@@ -164,6 +160,7 @@ bot.command('clear', async (ctx) => {
   await ctx.reply('Suhbat tarixi tozalandi.');
 });
 
+// ---------- Admin buyruqlari ----------
 adminCommand('admin', (ctx) =>
   reply(
     ctx,
@@ -260,6 +257,7 @@ adminCommand('broadcast', async (ctx) => {
   await reply(ctx, `Tayyor. Yuborildi: ${sent}, xato: ${failed}`);
 });
 
+// ---------- Oddiy matn: AI javob ----------
 const lastRequest = new Map();
 
 bot.on('text', async (ctx) => {
@@ -302,6 +300,7 @@ bot.on('text', async (ctx) => {
   }
 });
 
+// ---------- Ishga tushirish ----------
 bot
   .launch({ dropPendingUpdates: true }, () => console.log('Bot ishga tushdi'))
   .catch((err) => {
