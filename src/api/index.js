@@ -93,16 +93,13 @@ async function touchUser(ctx, inc = 0) {
 async function askGemini(history, text) {
   const host = ['generativelanguage', 'googleapis', 'com'].join('.');
   const endpoint = `https://${host}/v1beta/models/${MODEL}:generateContent`;
-  const headers = { 'Content-Type': 'application/json' };
-  if (GEMINI_API_KEY.startsWith('AQ.')) {
-    headers['Authorization'] = `Bearer ${GEMINI_API_KEY}`;
-  } else {
-    headers['x-goog-api-key'] = GEMINI_API_KEY;
-  }
 
   const res = await fetch(endpoint, {
     method: 'POST',
-    headers,
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': GEMINI_API_KEY,
+    },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
       contents: [...history, { role: 'user', parts: [{ text }] }],
@@ -117,6 +114,7 @@ async function askGemini(history, text) {
   }
   return data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || 'Javob olinmadi.';
 }
+
 // ---------- Telegram bot ----------
 const bot = new Telegraf(BOT_TOKEN);
 
