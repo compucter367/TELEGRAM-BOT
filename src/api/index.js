@@ -5,21 +5,42 @@ import { Telegraf } from 'telegraf';
 import { GoogleGenAI } from '@google/genai';
 import { MongoClient } from 'mongodb';
 
-dns.setServers(["8.8.8.8", "8.8.4.4"]);
+// Lokal kompyuterda DNS muammosi bo'lsa kerak; Railway'da shart emas
+if (!process.env.RAILWAY_ENVIRONMENT) {
+  dns.setServers(['8.8.8.8', '8.8.4.4']);
+}
 
-const { BOT_TOKEN, GEMINI_API_KEY, MONGODB_URI } = process.env;
-const MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
-const PORT = process.env.PORT || 3000;
+// Qiymatlardagi ortiqcha bo'sh joy / \r belgilarini olib tashlaymiz
+const env = (key) => (process.env[key] || '').trim();
+
+const BOT_TOKEN = env('BOT_TOKEN');
+const GEMINI_API_KEY = env('GEMINI_API_KEY');
+const MONGODB_URI = env('MONGODB_URI');
+const MODEL = env('GEMINI_MODEL') || 'gemini-3.5-flash';
+const PORT = Number(env('PORT')) || 3000;
 const HISTORY_LIMIT = 20; // AI ga yuboriladigan oxirgi xabarlar soni
 
 // Adminlar: Telegram ID lar, vergul bilan (masalan: 123456789,987654321)
-const ADMIN_IDS = (process.env.ADMIN_ID || '')
+const ADMIN_IDS = env('ADMIN_ID')
   .split(',')
   .map((s) => Number(s.trim()))
   .filter(Boolean);
 
-if (!BOT_TOKEN || !GEMINI_API_KEY || !MONGODB_URI) {
-  console.error(".env faylida BOT_TOKEN, GEMINI_API_KEY va MONGODB_URI bo'lishi kerak");
+// ---------- Express (Railway healthcheck) ----------
+// MUHIM: server eng birinchi ishga tushadi, MongoDB/bot xatosi bo'lsa ham
+// Railway "failed to respond" demaydi, xatoni esa Deploy logs'da ko'rasiz.
+const app = express();
+app.get('/', (req, res) => res.send('AI chat bot ishlayapti'));
+app.get('/health', (req, res) => res.json({ ok: true }));
+app.listen(PORT, '0.0.0.0', () => console.log(`Server ${PORT}-portda ishlayapti`));
+
+// Tushunarsiz crash bo'lmasin: xatoni logga yozamiz
+process.on('unhandledRejection', (err) => console.error('unhandledRejection:', err));
+process.on('uncaughtException', (err) => console.error('uncaughtException:', err));
+
+const missing = ['BOT_TOKEN', 'GEMINI_API_KEY', 'MONGODB_URI'].filter((k) => !env(k));
+if (missing.length) {
+  console.error(`Railway -> Variables bo'limida yo'q: ${missing.join(', ')}`);
   process.exit(1);
 }
 if (!ADMIN_IDS.length) {
@@ -35,14 +56,22 @@ const SYSTEM_PROMPT =
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------- MongoDB ----------
-const mongo = new MongoClient(MONGODB_URI);
-await mongo.connect();
-const db = mongo.db('aichatbot');
-const messages = db.collection('messages');
-const users = db.collection('users');
-await messages.createIndex({ chatId: 1, createdAt: 1 });
-await users.createIndex({ chatId: 1 }, { unique: true });
-console.log('MongoDB ulandi');
+const mongo = new MongoClient(MONGODB_URI, { serverSelectionTimeoutMS: 10000 });
+let messages;
+let users;
+try {
+  await mongo.connect();
+  const db = mongo.db('aichatbot');
+  messages = db.collection('messages');
+  users = db.collection('users');
+  await messages.createIndex({ chatId: 1, createdAt: 1 });
+  await users.createIndex({ chatId: 1 }, { unique: true });
+  console.log('MongoDB ulandi');
+} catch (err) {
+  console.error("MongoDB'ga ulanib bo'lmadi:", err.message);
+  console.error("Atlas -> Network Access -> 0.0.0.0/0 qo'shilganini va MONGODB_URI to'g'riligini tekshiring");
+  process.exit(1);
+}
 
 async function getHistory(chatId) {
   const docs = await messages
@@ -51,10 +80,13 @@ async function getHistory(chatId) {
     .limit(HISTORY_LIMIT)
     .toArray();
   // Gemini'da bot roli "assistant" emas, "model" deb nomlanadi
-  return docs.reverse().map((d) => ({
+  const history = docs.reverse().map((d) => ({
     role: d.role === 'assistant' ? 'model' : 'user',
     parts: [{ text: d.content }],
   }));
+  // Gemini suhbat "user" bilan boshlanishini talab qiladi
+  while (history.length && history[0].role !== 'user') history.shift();
+  return history;
 }
 
 async function saveMessage(chatId, role, content) {
@@ -88,6 +120,11 @@ const isAdmin = (ctx) => ADMIN_IDS.includes(ctx.from?.id);
 const reply = (ctx, text) => ctx.reply(String(text).slice(0, 4000));
 const getArgs = (ctx) => ctx.message.text.split(/\s+/).slice(1);
 
+// Handler ichidagi kutilmagan xatolar botni yiqitmasin
+bot.catch((err, ctx) => {
+  console.error(`Bot xatosi (${ctx.updateType}):`, err);
+});
+
 // Faqat adminlar uchun buyruq (boshqalarga jim turadi)
 function adminCommand(name, handler) {
   bot.command(name, async (ctx) => {
@@ -113,7 +150,7 @@ bot.use(async (ctx, next) => {
 bot.start(async (ctx) => {
   await touchUser(ctx);
   await ctx.reply(
-    "Salom! Men AI chat botman.\nSavol bering, javob beraman va suhbatni eslab qolaman.\nSuhbatlar saqlanad.\n\n/clear - suhbat tarixini tozalash"
+    "Salom! Men AI chat botman.\nSavol bering, javob beraman va suhbatni eslab qolaman.\nSuhbatlar saqlanadi.\n\n/clear - suhbat tarixini tozalash"
   );
 });
 
@@ -249,7 +286,7 @@ bot.on('text', async (ctx) => {
     await saveMessage(chatId, 'user', text);
     await saveMessage(chatId, 'assistant', answer);
 
-    await ctx.reply(answer);
+    await reply(ctx, answer);
 
     // Adminga foydalanuvchi xabari va bot javobini yuborish
     for (const adminId of ADMIN_IDS) {
@@ -270,18 +307,26 @@ bot.on('text', async (ctx) => {
   }
 });
 
-// ---------- Express (tekshiruv sahifasi) ----------
-const app = express();
-app.get('/', (req, res) => res.send('AI chat bot ishlayapti'));
-app.listen(PORT, () => console.log(`Server ${PORT}-portda ishlayapti`));
-
 // ---------- Ishga tushirish ----------
-bot.launch();
-console.log('Bot ishga tushdi');
+// launch() polling davomida tugamaydi, shuning uchun await qilinmaydi.
+// Token xato bo'lsa yoki 409 Conflict (bot boshqa joyda ham ishlayapti) bo'lsa logga chiqadi.
+bot
+  .launch({ dropPendingUpdates: true }, () => console.log('Bot ishga tushdi'))
+  .catch((err) => {
+    console.error('Botni ishga tushirib bo‘lmadi:', err.message);
+    process.exit(1);
+  });
 
+let stopping = false;
 const shutdown = async (signal) => {
-  bot.stop(signal);
-  await mongo.close();
+  if (stopping) return;
+  stopping = true;
+  try {
+    bot.stop(signal);
+  } catch {
+    /* bot hali ishga tushmagan bo'lishi mumkin */
+  }
+  await mongo.close().catch(() => {});
   process.exit(0);
 };
 process.once('SIGINT', () => shutdown('SIGINT'));
